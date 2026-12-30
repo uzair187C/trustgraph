@@ -1009,3 +1009,42 @@ class TestBooleanCast:
         )
 
         assert evaluate_expression(expr, {"x": lit(value)}) is expected
+
+
+class TestStringFunctionsKeepLanguage:
+    """String functions return the language tag of their first argument."""
+
+    def _eval(self, expression, **solution):
+        from trustgraph.query.sparql.parser import parse_sparql
+        parsed = parse_sparql(f"SELECT ({expression} AS ?r) WHERE {{}}")
+        result = evaluate_expression(parsed.algebra.p.p.expr, solution)
+        return result.value, result.language or ""
+
+    @pytest.mark.parametrize("expression, value", [
+        ("UCASE(?x)", "FOOBAR"),
+        ("LCASE(?x)", "foobar"),
+        ("SUBSTR(?x, 4)", "bar"),
+        ("SUBSTR(?x, 1, 3)", "foo"),
+        ("SUBSTR(?x, 1, 0)", ""),
+        ("STRBEFORE(?x, 'bar')", "foo"),
+        ("STRAFTER(?x, 'foo')", "bar"),
+        ("REPLACE(?x, 'foo', 'x')", "xbar"),
+    ])
+    def test_tag_is_kept(self, expression, value):
+        x = lit("foobar", language="en")
+        assert self._eval(expression, x=x) == (value, "en")
+        assert self._eval(expression, x=lit("foobar")) == (value, "")
+
+    @pytest.mark.parametrize("function", ["STRBEFORE", "STRAFTER"])
+    def test_no_match_has_no_tag(self, function):
+        x = lit("foobar", language="en")
+        assert self._eval(f"{function}(?x, 'z')", x=x) == ("", "")
+
+    @pytest.mark.parametrize("expression, expected", [
+        ("CONCAT('foo'@en, 'bar'@en)", ("foobar", "en")),
+        ("CONCAT('foo'@en, 'bar')", ("foobar", "")),
+        ("CONCAT('foo'@en, 'bar'@fr)", ("foobar", "")),
+        ("CONCAT('foo', 'bar')", ("foobar", "")),
+    ])
+    def test_concat(self, expression, expected):
+        assert self._eval(expression) == expected

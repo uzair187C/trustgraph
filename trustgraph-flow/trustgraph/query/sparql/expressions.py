@@ -369,12 +369,12 @@ def _eval_builtin(name, node, solution):
         return len(val)
 
     if builtin == "UCASE":
-        val = _to_string(evaluate_expression(node.arg, solution))
-        return Term(type=LITERAL, value=val.upper())
+        val = evaluate_expression(node.arg, solution)
+        return _string_like(val, _to_string(val).upper())
 
     if builtin == "LCASE":
-        val = _to_string(evaluate_expression(node.arg, solution))
-        return Term(type=LITERAL, value=val.lower())
+        val = evaluate_expression(node.arg, solution)
+        return _string_like(val, _to_string(val).lower())
 
     if builtin == "CONTAINS":
         string = _to_string(evaluate_expression(node.arg1, solution))
@@ -392,8 +392,13 @@ def _eval_builtin(name, node, solution):
         return string.endswith(suffix)
 
     if builtin == "CONCAT":
-        args = [_to_string(evaluate_expression(a, solution)) for a in node.arg]
-        return Term(type=LITERAL, value="".join(args))
+        args = [evaluate_expression(a, solution) for a in node.arg]
+        value = "".join(_to_string(a) for a in args)
+        # The result has a language only if every argument has that language
+        tags = {_language(a).lower() for a in args}
+        if len(tags) == 1:
+            return _string_like(args[0], value)
+        return Term(type=LITERAL, value=value)
 
     if builtin == "IF":
         cond = _effective_boolean(evaluate_expression(node.arg1, solution))
@@ -466,27 +471,30 @@ def _eval_builtin(name, node, solution):
         return floor + 1 if val - floor >= 0.5 else floor
 
     if builtin == "STRBEFORE":
-        string = _to_string(evaluate_expression(node.arg1, solution))
+        arg = evaluate_expression(node.arg1, solution)
+        string = _to_string(arg)
         sep = _to_string(evaluate_expression(node.arg2, solution))
         idx = string.find(sep)
         if idx < 0:
             return Term(type=LITERAL, value="")
-        return Term(type=LITERAL, value=string[:idx])
+        return _string_like(arg, string[:idx])
 
     if builtin == "STRAFTER":
-        string = _to_string(evaluate_expression(node.arg1, solution))
+        arg = evaluate_expression(node.arg1, solution)
+        string = _to_string(arg)
         sep = _to_string(evaluate_expression(node.arg2, solution))
         idx = string.find(sep)
         if idx < 0:
             return Term(type=LITERAL, value="")
-        return Term(type=LITERAL, value=string[idx + len(sep):])
+        return _string_like(arg, string[idx + len(sep):])
 
     if builtin == "ENCODE_FOR_URI":
         val = _to_string(evaluate_expression(node.arg, solution))
         return Term(type=LITERAL, value=quote(val, safe=""))
 
     if builtin == "REPLACE":
-        string = _to_string(evaluate_expression(node.arg, solution))
+        arg = evaluate_expression(node.arg, solution)
+        string = _to_string(arg)
         pattern = _to_string(evaluate_expression(node.pattern, solution))
         replacement = _to_string(
             evaluate_expression(node.replacement, solution)
@@ -508,12 +516,13 @@ def _eval_builtin(name, node, solution):
                 string,
                 flags=re_flags,
             )
-            return Term(type=LITERAL, value=result)
+            return _string_like(arg, result)
         except re.error:
             return None
 
     if builtin == "SUBSTR":
-        string = _to_string(evaluate_expression(node.arg, solution))
+        arg = evaluate_expression(node.arg, solution)
+        string = _to_string(arg)
         start = _to_numeric(evaluate_expression(node.start, solution))
         if start is None:
             return None
@@ -523,10 +532,10 @@ def _eval_builtin(name, node, solution):
             if length is None:
                 return None
             if length <= 0:
-                return Term(type=LITERAL, value="")
+                return _string_like(arg, "")
             end_idx = max(start_idx, start_idx + int(length))
-            return Term(type=LITERAL, value=string[start_idx:end_idx])
-        return Term(type=LITERAL, value=string[start_idx:])
+            return _string_like(arg, string[start_idx:end_idx])
+        return _string_like(arg, string[start_idx:])
 
     if builtin == "EXISTS":
         exists_cb = _exists_callback_var.get()
@@ -665,6 +674,18 @@ def _eval_in(node, solution):
 
 
 # --- Value conversion helpers ---
+
+def _language(val):
+    """The language tag of a value, or "" if it has none."""
+    if isinstance(val, Term) and val.type == LITERAL:
+        return val.language or ""
+    return ""
+
+
+def _string_like(arg, value):
+    """A string literal with the language tag of the argument it is from."""
+    return Term(type=LITERAL, value=value, language=_language(arg))
+
 
 def _effective_boolean(val):
     """Convert a value to its effective boolean value (EBV)."""
