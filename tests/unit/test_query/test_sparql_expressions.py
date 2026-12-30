@@ -116,11 +116,12 @@ class TestRelationalExpressions:
         sol = {"x": lit("one"), "y": lit("two")}
         assert evaluate_expression(expr, sol) is False
 
-    def test_none_operand_returns_false(self):
+    def test_none_operand_is_an_error_not_false(self):
         from rdflib.term import Variable
         from rdflib import Literal
         expr = self._make_relational(Variable("x"), "=", Literal("a"))
-        assert evaluate_expression(expr, {}) is False
+        assert evaluate_expression(expr, {}) is None
+        assert _effective_boolean(None) is False
 
 
 class TestLogicalExpressions:

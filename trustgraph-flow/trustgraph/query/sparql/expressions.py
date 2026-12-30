@@ -76,6 +76,10 @@ def evaluate_expression(expr, solution, exists_cb=None):
     """
     Evaluate a SPARQL expression against a solution binding.
 
+    None stands for a SPARQL error, such as the use of an unbound variable.
+    An error is not the same as false: NOT of an error is still an error, so
+    a FILTER drops the row either way.
+
     Args:
         expr: rdflib algebra expression node
         solution: dict mapping variable names to Term values
@@ -156,7 +160,7 @@ def _evaluate_comp_value(node, solution):
     # Unary NOT
     if name == "UnaryNot":
         val = evaluate_expression(node.expr, solution)
-        return not _effective_boolean(val)
+        return None if val is None else not _effective_boolean(val)
 
     # Unary plus/minus
     if name == "UnaryPlus":
@@ -178,11 +182,15 @@ def _evaluate_comp_value(node, solution):
         return _eval_in(node, solution)
 
     if name == "Builtin_NOTIN":
-        return not _eval_in(node, solution)
+        found = _eval_in(node, solution)
+        return None if found is None else not found
 
     # SPARQL built-in functions
     if name.startswith("Builtin_"):
-        return _eval_builtin(name, node, solution)
+        try:
+            return _eval_builtin(name, node, solution)
+        except ExpressionError:
+            return None
 
     # Function call
     if name == "Function":
@@ -203,7 +211,7 @@ def _eval_relational(node, solution):
     op = node.op
 
     if left is None or right is None:
-        return False
+        return None
 
     left_cmp = _comparable_value(left)
     right_cmp = _comparable_value(right)
@@ -245,27 +253,27 @@ def _eval_relational(node, solution):
 
 
 def _eval_conditional_and(node, solution):
-    """Evaluate AND expression."""
-    result = _effective_boolean(evaluate_expression(node.expr, solution))
-    if not result:
-        return False
-    for other in node.other:
-        result = _effective_boolean(evaluate_expression(other, solution))
-        if not result:
+    """Evaluate AND expression: false wins over an error."""
+    result = True
+    for operand in (node.expr, *node.other):
+        val = evaluate_expression(operand, solution)
+        if val is None:
+            result = None
+        elif not _effective_boolean(val):
             return False
-    return True
+    return result
 
 
 def _eval_conditional_or(node, solution):
-    """Evaluate OR expression."""
-    result = _effective_boolean(evaluate_expression(node.expr, solution))
-    if result:
-        return True
-    for other in node.other:
-        result = _effective_boolean(evaluate_expression(other, solution))
-        if result:
+    """Evaluate OR expression: true wins over an error."""
+    result = False
+    for operand in (node.expr, *node.other):
+        val = evaluate_expression(operand, solution)
+        if val is None:
+            result = None
+        elif _effective_boolean(val):
             return True
-    return False
+    return result
 
 
 def _eval_additive(node, solution):
@@ -302,6 +310,19 @@ def _eval_multiplicative(node, solution):
     return result
 
 
+def _bound_arg(expr, solution):
+    """Evaluate a function argument that must have a value."""
+    val = evaluate_expression(expr, solution)
+    if val is None:
+        raise ExpressionError("Function argument is unbound")
+    return val
+
+
+def _string_arg(expr, solution):
+    """Evaluate a function argument that must have a value, as a string."""
+    return _to_string(_bound_arg(expr, solution))
+
+
 def _eval_builtin(name, node, solution):
     """Evaluate SPARQL built-in functions."""
     builtin = name[len("Builtin_"):]
@@ -311,29 +332,28 @@ def _eval_builtin(name, node, solution):
         return var_name in solution and solution[var_name] is not None
 
     if builtin == "isIRI" or builtin == "isURI":
-        val = evaluate_expression(node.arg, solution)
+        val = _bound_arg(node.arg, solution)
         return isinstance(val, Term) and val.type == IRI
 
     if builtin == "isLITERAL":
-        val = evaluate_expression(node.arg, solution)
+        val = _bound_arg(node.arg, solution)
         return isinstance(val, Term) and val.type == LITERAL
 
     if builtin == "isBLANK":
-        val = evaluate_expression(node.arg, solution)
+        val = _bound_arg(node.arg, solution)
         return isinstance(val, Term) and val.type == BLANK
 
     if builtin == "STR":
-        val = evaluate_expression(node.arg, solution)
-        return Term(type=LITERAL, value=_to_string(val))
+        return Term(type=LITERAL, value=_string_arg(node.arg, solution))
 
     if builtin == "LANG":
-        val = evaluate_expression(node.arg, solution)
+        val = _bound_arg(node.arg, solution)
         if isinstance(val, Term) and val.type == LITERAL:
             return Term(type=LITERAL, value=val.language or "")
         return Term(type=LITERAL, value="")
 
     if builtin == "DATATYPE":
-        val = evaluate_expression(node.arg, solution)
+        val = _bound_arg(node.arg, solution)
         if isinstance(val, Term) and val.type == LITERAL:
             if val.language:
                 return Term(
@@ -345,11 +365,11 @@ def _eval_builtin(name, node, solution):
         return Term(type=IRI, iri="http://www.w3.org/2001/XMLSchema#string")
 
     if builtin == "REGEX":
-        text = _to_string(evaluate_expression(node.text, solution))
-        pattern = _to_string(evaluate_expression(node.pattern, solution))
+        text = _string_arg(node.text, solution)
+        pattern = _string_arg(node.pattern, solution)
         flags_str = ""
         if hasattr(node, "flags") and node.flags is not None:
-            flags_str = _to_string(evaluate_expression(node.flags, solution))
+            flags_str = _string_arg(node.flags, solution)
 
         re_flags = 0
         if "i" in flags_str:
@@ -365,39 +385,39 @@ def _eval_builtin(name, node, solution):
             return False
 
     if builtin == "STRLEN":
-        val = _to_string(evaluate_expression(node.arg, solution))
+        val = _string_arg(node.arg, solution)
         return len(val)
 
     if builtin == "UCASE":
-        val = _to_string(evaluate_expression(node.arg, solution))
+        val = _string_arg(node.arg, solution)
         return Term(type=LITERAL, value=val.upper())
 
     if builtin == "LCASE":
-        val = _to_string(evaluate_expression(node.arg, solution))
+        val = _string_arg(node.arg, solution)
         return Term(type=LITERAL, value=val.lower())
 
     if builtin == "CONTAINS":
-        string = _to_string(evaluate_expression(node.arg1, solution))
-        pattern = _to_string(evaluate_expression(node.arg2, solution))
+        string = _string_arg(node.arg1, solution)
+        pattern = _string_arg(node.arg2, solution)
         return pattern in string
 
     if builtin == "STRSTARTS":
-        string = _to_string(evaluate_expression(node.arg1, solution))
-        prefix = _to_string(evaluate_expression(node.arg2, solution))
+        string = _string_arg(node.arg1, solution)
+        prefix = _string_arg(node.arg2, solution)
         return string.startswith(prefix)
 
     if builtin == "STRENDS":
-        string = _to_string(evaluate_expression(node.arg1, solution))
-        suffix = _to_string(evaluate_expression(node.arg2, solution))
+        string = _string_arg(node.arg1, solution)
+        suffix = _string_arg(node.arg2, solution)
         return string.endswith(suffix)
 
     if builtin == "CONCAT":
-        args = [_to_string(evaluate_expression(a, solution)) for a in node.arg]
+        args = [_string_arg(a, solution) for a in node.arg]
         return Term(type=LITERAL, value="".join(args))
 
     if builtin == "IF":
-        cond = _effective_boolean(evaluate_expression(node.arg1, solution))
-        if cond:
+        cond = _bound_arg(node.arg1, solution)
+        if _effective_boolean(cond):
             return evaluate_expression(node.arg2, solution)
         else:
             return evaluate_expression(node.arg3, solution)
@@ -466,34 +486,32 @@ def _eval_builtin(name, node, solution):
         return floor + 1 if val - floor >= 0.5 else floor
 
     if builtin == "STRBEFORE":
-        string = _to_string(evaluate_expression(node.arg1, solution))
-        sep = _to_string(evaluate_expression(node.arg2, solution))
+        string = _string_arg(node.arg1, solution)
+        sep = _string_arg(node.arg2, solution)
         idx = string.find(sep)
         if idx < 0:
             return Term(type=LITERAL, value="")
         return Term(type=LITERAL, value=string[:idx])
 
     if builtin == "STRAFTER":
-        string = _to_string(evaluate_expression(node.arg1, solution))
-        sep = _to_string(evaluate_expression(node.arg2, solution))
+        string = _string_arg(node.arg1, solution)
+        sep = _string_arg(node.arg2, solution)
         idx = string.find(sep)
         if idx < 0:
             return Term(type=LITERAL, value="")
         return Term(type=LITERAL, value=string[idx + len(sep):])
 
     if builtin == "ENCODE_FOR_URI":
-        val = _to_string(evaluate_expression(node.arg, solution))
+        val = _string_arg(node.arg, solution)
         return Term(type=LITERAL, value=quote(val, safe=""))
 
     if builtin == "REPLACE":
-        string = _to_string(evaluate_expression(node.arg, solution))
-        pattern = _to_string(evaluate_expression(node.pattern, solution))
-        replacement = _to_string(
-            evaluate_expression(node.replacement, solution)
-        )
+        string = _string_arg(node.arg, solution)
+        pattern = _string_arg(node.pattern, solution)
+        replacement = _string_arg(node.replacement, solution)
         flags_str = ""
         if hasattr(node, "flags") and node.flags is not None:
-            flags_str = _to_string(evaluate_expression(node.flags, solution))
+            flags_str = _string_arg(node.flags, solution)
         re_flags = 0
         if "i" in flags_str:
             re_flags |= re.IGNORECASE
@@ -513,7 +531,7 @@ def _eval_builtin(name, node, solution):
             return None
 
     if builtin == "SUBSTR":
-        string = _to_string(evaluate_expression(node.arg, solution))
+        string = _string_arg(node.arg, solution)
         start = _to_numeric(evaluate_expression(node.start, solution))
         if start is None:
             return None
@@ -543,8 +561,8 @@ def _eval_builtin(name, node, solution):
         return True
 
     if builtin == "LANGMATCHES":
-        tag = _to_string(evaluate_expression(node.arg1, solution))
-        rng = _to_string(evaluate_expression(node.arg2, solution))
+        tag = _string_arg(node.arg1, solution)
+        rng = _string_arg(node.arg2, solution)
         if rng == "*":
             return len(tag) > 0
         t = tag.lower()
@@ -552,12 +570,12 @@ def _eval_builtin(name, node, solution):
         return t == r or t.startswith(r + "-")
 
     if builtin == "IRI" or builtin == "URI":
-        val = _to_string(evaluate_expression(node.arg, solution))
+        val = _string_arg(node.arg, solution)
         return Term(type=IRI, iri=val)
 
     if builtin == "BNODE":
         if hasattr(node, "arg") and node.arg is not None:
-            label = _to_string(evaluate_expression(node.arg, solution))
+            label = _string_arg(node.arg, solution)
             return Term(type=BLANK, id=label)
         return Term(type=BLANK, id=str(uuid.uuid4()))
 
@@ -589,32 +607,32 @@ def _eval_builtin(name, node, solution):
         return Term(type=LITERAL, value=str(uuid.uuid4()))
 
     if builtin == "MD5":
-        val = _to_string(evaluate_expression(node.arg, solution))
+        val = _string_arg(node.arg, solution)
         return Term(
             type=LITERAL, value=hashlib.md5(val.encode()).hexdigest()
         )
 
     if builtin == "SHA1":
-        val = _to_string(evaluate_expression(node.arg, solution))
+        val = _string_arg(node.arg, solution)
         return Term(
             type=LITERAL, value=hashlib.sha1(val.encode()).hexdigest()
         )
 
     if builtin == "SHA256":
-        val = _to_string(evaluate_expression(node.arg, solution))
+        val = _string_arg(node.arg, solution)
         return Term(
             type=LITERAL, value=hashlib.sha256(val.encode()).hexdigest()
         )
 
     if builtin == "SHA512":
-        val = _to_string(evaluate_expression(node.arg, solution))
+        val = _string_arg(node.arg, solution)
         return Term(
             type=LITERAL, value=hashlib.sha512(val.encode()).hexdigest()
         )
 
     if builtin == "sameTerm":
-        left = evaluate_expression(node.arg1, solution)
-        right = evaluate_expression(node.arg2, solution)
+        left = _bound_arg(node.arg1, solution)
+        right = _bound_arg(node.arg2, solution)
         if not isinstance(left, Term) or not isinstance(right, Term):
             return False
         from . solutions import _term_key
@@ -629,6 +647,8 @@ def _eval_function(node, solution):
     # Cast functions (xsd:integer, xsd:string, etc.)
     iri = str(node.iri) if hasattr(node, "iri") else ""
     args = [evaluate_expression(a, solution) for a in node.expr]
+    if any(a is None for a in args):
+        return None
 
     xsd = "http://www.w3.org/2001/XMLSchema#"
     if iri == xsd + "integer":
@@ -657,11 +677,16 @@ def _eval_function(node, solution):
 def _eval_in(node, solution):
     """Evaluate IN expression."""
     val = evaluate_expression(node.expr, solution)
+    if val is None:
+        return None
+    result = False
     for item in node.other:
         other = evaluate_expression(item, solution)
-        if _comparable_value(val) == _comparable_value(other):
+        if other is None:
+            result = None
+        elif _comparable_value(val) == _comparable_value(other):
             return True
-    return False
+    return result
 
 
 # --- Value conversion helpers ---
